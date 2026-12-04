@@ -6,12 +6,13 @@ from pathlib import Path
 from openpyxl.utils import get_column_letter
 from PIL import Image
 
-from thermal_phases import image_digest, locate_events, meter_steps, phase_text
+from thermal_phases import clock_text, image_digest, locate_events, meter_steps, phase_text
 from powerz_db import analyze_meter
 
 
 _CHARGING_TAPER = re.compile(r'尾段渐降|恒流转恒压|持续减流')
-_NOMINAL_STAGE = re.compile(r'^约?\s*(\d+(?:\.\d+)?)\s*V\s*/\s*(\d+(?:\.\d+)?)\s*A\b')
+_NOMINAL_STAGE = re.compile(r'^约?\s*(\d+(?:\.\d+)?)\s*V\s*/\s*(\d+(?:\.\d+)?)\s*A(?![a-z])', re.I)
+_STAGE_DURATION = re.compile(r'(?<![\d:])(\d+):([0-5]\d):([0-5]\d)(\.\d{1,3})?(?![\d.:])')
 
 
 def report_stage_text(value, charging):
@@ -20,9 +21,30 @@ def report_stage_text(value, charging):
         if charging and _CHARGING_TAPER.search(line):
             continue
         line = _NOMINAL_STAGE.sub(r'\1V/\2A', line)
-        line = re.sub(r'(?<!\d)(\d+):([0-5]\d):([0-5]\d)(?![\d.:])',
-                      lambda m: f'{int(m[1])}h{int(m[2])}min{int(m[3])}s', line)
+        line = _STAGE_DURATION.sub(
+            lambda m: f'{int(m[1])}h{int(m[2])}min{int(m[3])}{m[4] or ""}s', line)
         lines.append(line)
+    return '\n'.join(lines)
+
+
+def measured_stage_text(stages, charging):
+    stages = [s for s in stages if not (charging and s['taper'])]
+    groups = []
+    for stage in stages:
+        # Large recordings can cycle between the same settings dozens of times.
+        # Group only for presentation; event rows retain chronological order.
+        match = next((g for g in groups if abs(g[0]['volts']-stage['volts']) <= .05
+                      and abs(g[0]['amps']-stage['amps']) <= .05), None) if len(stages) > 12 else None
+        if match is None:
+            groups.append([stage])
+        else:
+            match.append(stage)
+    lines = []
+    for group in groups:
+        seconds = sum(s['seconds'] for s in group)
+        v, a = (sum(s[k]*s['seconds'] for s in group)/seconds for k in ('volts', 'amps'))
+        repeat = f'{len(group)}段合计 ' if len(group) > 1 else ''
+        lines.append(f'{round(v,2):g}V/{round(a,2):g}A {repeat}{clock_text(seconds)}')
     return '\n'.join(lines)
 
 
@@ -31,10 +53,86 @@ def color_verdicts(cells, address):
     rules = cells.FormatConditions
     for verdict, color in [('PASS', 0x008000), ('FAIL', 0x0000FF)]:
         expression = f'=RIGHT({address},4)="{verdict}"'
-        if not any(str(rule.Formula1).upper() == expression for rule in rules):
+        rule = next((item for item in rules if item.Type == 2
+                     and str(item.Formula1).upper() == expression), None)
+        if rule is None:
             rule = rules.Add(2, 1, expression)
-            rule.Font.Color = color
-            rule.SetFirstPriority()
+        rule.Font.Color = color
+        rule.SetFirstPriority()
+
+
+def format_temperature_cells(summary, channels=()):
+    # Excel interprets relative CF references using the current selection.
+    summary.Parent.Activate()
+    summary.Activate()
+    summary.Range('D5').Select()
+    pale = 0xCCF2FF
+    types = {ch['hardware_name']: ch.get('component_type', '') for ch in channels}
+    shell_rows = []
+    for row, (hardware, name) in enumerate(summary.Range('B5:C27').Value, 5):
+        band = summary.Range(f'A{row}:Q{row}')
+        component = types.get(hardware, '')
+        labels = f'{name or ""} {component}'
+        if name and not re.search(r'NTC|环境', labels, re.I):
+            surface = '壳' in labels
+            legacy_surface = False
+            # Keep a legacy probe's classification across refreshes, tied to
+            # its name so reassigning the channel does not mark the new probe.
+            quoted_name = str(name).replace('"', '""')
+            identity = f'$C${row}="{quoted_name}"'
+            if not surface and not component:
+                # Some legacy reports explicitly classified probes such as 灯显.
+                expressions = [str(rule.Formula1) for rule in summary.Cells(row, 4).FormatConditions
+                               if rule.Type == 2]
+                legacy_surface = any('"ThermalShell"' in f
+                              or ('"ThermalLegacySurface"' in f and identity in f)
+                              or re.fullmatch(r'=AND\(ISNUMBER\((D\d+)\),\1>\$P\d+\)', f, re.I)
+                              for f in expressions)
+                surface = legacy_surface or (hardware not in types and any(
+                    '"ThermalSurfacePeak"' in f and identity in f for f in expressions))
+            if surface:
+                shell_rows.append((row, identity, legacy_surface))
+        if band.Interior.Color == pale:
+            band.Interior.ColorIndex = -4142
+        elif summary.Cells(row, 3).Interior.Color == pale:
+            # Old reports can have partial bands after columns were moved.
+            for cell in band.Cells:
+                if cell.Interior.Color == pale:
+                    cell.Interior.ColorIndex = -4142
+
+    rules = summary.Range('D5:O27').FormatConditions
+    for index in range(rules.Count, 0, -1):
+        rule = rules.Item(index)
+        if rule.Type != 2:
+            continue
+        expression = str(rule.Formula1)
+        # Early reports used the same three shell rules without an ownership tag.
+        legacy_shell = re.fullmatch(
+            r'=AND\(ISNUMBER\(([A-Z]+\d+)\),(?:\1>(\$P\d+)(?:-1,\1<=\2)?'
+            r'|\1<=\$P\d+-1,\1=MAX\([A-Z]+\$\d+:[A-Z]+\$\d+\))\)', expression, re.I)
+        if (legacy_shell or any(tag in expression for tag in
+                                ('"ThermalShell"', '"ThermalOverLimit"', '"ThermalSurfacePeak"'))):
+            rule.Delete()
+
+    peaks = ','.join(f'D${row}' for row, _, _ in shell_rows)
+    for row, identity, legacy_surface in shell_rows:
+        cell, limit = f'D{row}', f'$P{row}'
+        summary.Range(cell).Select()
+        legacy_tag = 'N("ThermalLegacySurface")=0,' if legacy_surface else ''
+        formula = (f'=AND(N("ThermalSurfacePeak")=0,{legacy_tag}{identity},ISNUMBER({cell}),ISNUMBER({limit}),'
+                   f'{cell}<={limit}-1,{cell}=MAX({peaks}))')
+        data = summary.Range(f'D{row}:O{row}')
+        peak_rule = data.FormatConditions.Add(2, 1, formula)
+        peak_rule.Interior.Color = 0x84C774
+        peak_rule.SetFirstPriority()
+        peak_rule.StopIfTrue = True
+
+    summary.Range('D5').Select()
+    formula = '=AND(N("ThermalOverLimit")=0,ISNUMBER(D5),ISNUMBER($P5),D5>$P5)'
+    rule = rules.Add(2, 1, formula)
+    rule.Interior.Color = 0x6767FF
+    rule.SetFirstPriority()
+    rule.StopIfTrue = True
 
 
 def configure_summary(summary, channels):
@@ -69,6 +167,7 @@ def configure_summary(summary, channels):
                                    'IF(COUNTIF(Q5:Q27,"PASS"),"PASS","待测"))')
     color_verdicts(summary.Range('Q5:Q27'), 'Q5')
     color_verdicts(summary.Range('J1'), 'J1')
+    format_temperature_cells(summary, channels)
     return dict(positions)
 
 
@@ -81,7 +180,7 @@ def place_image(shape, path, left, top, width, height):
     shape.Left, shape.Top = left, top
 
 
-def format_detail(sheet, summary, column, cond, channels, positions, settings, log):
+def format_detail(sheet, summary, column, cond, channels, positions, settings, log, public_photos=()):
     db_path = settings.get('db_path')
     if (not db_path and (settings.get('events') or settings.get('summary'))
             and settings.get('image_hash') != image_digest(cond['powerz'])):
@@ -124,7 +223,10 @@ def format_detail(sheet, summary, column, cond, channels, positions, settings, l
         sheet.Columns(j).ColumnWidth = 13
     charging = re.search(r'放电|充电', cond['name'])
     charging = bool(charging and charging.group() == '充电')
-    desc = report_stage_text(settings.get('summary', ''), charging)
+    stages = settings.get('summary') or ''
+    if not stages and db_data:
+        stages = measured_stage_text(db_data['stages'], charging)
+    desc = report_stage_text(stages, charging)
     summary.Cells(28,column).Value = desc or None
     if desc:
         summary.Columns(column).ColumnWidth = max(26,summary.Columns(column).ColumnWidth)
@@ -162,11 +264,13 @@ def format_detail(sheet, summary, column, cond, channels, positions, settings, l
     r = 6
     while sheet.Cells(r,side).Top < top:
         r += 1
-    photo = settings.get('detail_photo')
-    if photo:
-        if not Path(photo).is_file():
-            raise ValueError(f'测温点位图片不存在：{photo}')
+    photos = [settings['detail_photo']] if settings.get('detail_photo') else public_photos
+    if photos:
         sheet.Cells(r,side).Value = '测温点位参考'
         top = sheet.Cells(r+1,side).Top
-        picture = sheet.Shapes.AddPicture(photo,0,-1,left,top,300,240)
+    for photo in photos:
+        if not Path(photo).is_file():
+            raise ValueError(f'[{cond["name"]}] 找不到测点照片，请重新选择：{photo}')
+        picture = sheet.Shapes.AddPicture(str(Path(photo).resolve()),0,-1,left,top,300,240)
         place_image(picture,photo,left,top,420,325)
+        top += picture.Height + 6

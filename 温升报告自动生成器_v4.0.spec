@@ -37,7 +37,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='ThermalReportGenerator_v4.1.0',
+    name='ThermalReportGenerator_v4.1.1',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

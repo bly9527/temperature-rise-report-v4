@@ -16,9 +16,10 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from functools import wraps
 from contextlib import suppress
+from pathlib import Path
 
 import openpyxl
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.utils.datetime import from_excel, to_excel
 from powerz_title import write_titled_powerz
 
@@ -65,6 +66,47 @@ def _report_digest(path):
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(block)
     return digest.digest()
+
+
+def _log_shared_csvs(config_dir, report_path, conditions, log):
+    if not config_dir:
+        return
+    def normalized(path):
+        return os.path.normcase(os.path.abspath(path))
+
+    current = normalized(report_path)
+    candidates = {}
+    for config in Path(config_dir).glob('*.json'):
+        try:
+            project = json.loads(config.read_text(encoding='utf-8-sig'))
+            if not isinstance(project, dict) or normalized(project.get('project_excel') or '') == current:
+                continue
+            for item in project.get('conditions') or ():
+                if isinstance(item, dict) and item.get('csv'):
+                    path = normalized(item['csv'])
+                    candidates.setdefault(path, set()).add(config.stem)
+        except (OSError, ValueError, TypeError):
+            continue
+    selected = {normalized(c['csv']): c for c in conditions}
+    sizes = {os.path.getsize(path) for path in selected}
+    hashes = {}
+    def digest(path):
+        if path not in hashes:
+            hashes[path] = _report_digest(path)
+        return hashes[path]
+
+    owners = {}
+    for path, names in candidates.items():
+        try:
+            if os.path.getsize(path) in sizes:
+                owners.setdefault(digest(path), set()).update(names)
+        except OSError:
+            continue
+    for path, condition in selected.items():
+        projects = owners.get(digest(path)) if owners else None
+        if projects:
+            log(f'数据核对：[{condition["name"]}] 的 CSV 与工程【{"、".join(sorted(projects))}】'
+                '的温度文件内容相同，请核对样机。')
 
 
 def _get_summary_sheet(workbook):
@@ -118,9 +160,7 @@ def _save_report_state(workbook, state):
     sheet.Visible = 2  # xlSheetVeryHidden，随报告保存并支持复制后继续更新。
 
 
-def _legacy_picture_hashes(path):
-    """用图片内容匹配旧报告，避免凭本次勾选顺序替换旧图片。"""
-    hashes = {}
+def _embedded_pictures(path, wanted=None):
     ns = {'xdr': 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing',
           'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
     relns = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
@@ -139,13 +179,33 @@ def _legacy_picture_hashes(path):
                 blip = pic.find('.//a:blip', ns)
                 if props is None or blip is None:
                     continue
+                shape = props.get('name')
+                if wanted is not None and shape not in wanted:
+                    continue
                 target = relationships.get(blip.get(relns + 'embed'))
                 if not target:
                     continue
                 media = (target.lstrip('/') if target.startswith('/') else
                          posixpath.normpath(posixpath.join(posixpath.dirname(name), target)))
-                hashes[props.get('name')] = hashlib.sha256(archive.read(media)).hexdigest()
-    return hashes
+                yield shape, media, archive.read(media)
+
+
+def _legacy_picture_hashes(path):
+    return {name: hashlib.sha256(data).hexdigest() for name, _, data in _embedded_pictures(path)}
+
+
+def _public_photo_paths(work_path, images, directory):
+    records = sorted(images.values(), key=lambda r: r['slot'])
+    missing = {r['shape'] for r in records if not os.path.isfile(r.get('path') or '')}
+    recovered = {}
+    if missing:
+        for shape, media, data in _embedded_pictures(work_path, missing):
+            if shape in recovered:
+                raise ValueError('报告中存在重名的测点照片，请重新选择公共固定图片。')
+            local = Path(directory) / f'photo_{len(recovered)}{Path(media).suffix}'
+            local.write_bytes(data)
+            recovered[shape] = str(local)
+    return [recovered.get(r['shape']) or r.get('path') or '' for r in records]
 
 
 def sanitize_sheet_title(title):
@@ -428,6 +488,81 @@ def _validate_condition_positions(state):
         raise ValueError('报告工况位置记录异常，请先核对报告；原报告未修改')
 
 
+_PEAK_LINK = re.compile(r"=(?:'((?:[^']|'')+)'|([^'!\[\]]+))!\$?([A-Z]{1,3})\$?2", re.I)
+
+
+def _reconcile_detail_sheets(book, summary, state):
+    """Resolve renamed detail tabs from the peak links Excel maintains on rename."""
+    _validate_condition_positions(state)
+    grid = summary.Range('D4:O27').Formula
+    tabs = {sheet.Name.casefold(): sheet for sheet in book.Worksheets}
+    links = {}
+    for offset in range(12):
+        names = set()
+        for row in grid[1:]:
+            value = row[offset]
+            if isinstance(value, str) and value.startswith('='):
+                match = _PEAK_LINK.fullmatch(value)
+                if match:
+                    names.add((match[1] or match[2]).replace("''", "'").casefold())
+                else:
+                    names.add(None)
+        links[offset + 4] = names
+    for record in state['conditions'].values():
+        col = int(record['column'])
+        saved = record['sheet'].casefold()
+        target = saved
+        names = links[col]
+        header = str(grid[0][col - 4] or '').strip()
+        if header and header != record['name']:
+            raise ValueError(f'第 {col} 列的表头与工况记录不一致，请核对报告。')
+        if names:
+            if len(names) != 1 or None in names or (saved in tabs and saved not in names):
+                raise ValueError(f'[{header}] 的最高温公式与附表记录冲突，请核对报告。')
+            target = next(iter(names))
+        if (target not in tabs or target in (*SUMMARY_NAMES, STATE_SHEET.casefold())
+                or any(target in others for c, others in links.items() if c != col)):
+            raise ValueError(f'[{header}] 无法唯一确定对应的测温附表，请核对报告。')
+        if target != saved:
+            detail = tabs[target]
+            if '扫描' not in str(detail.Cells(3, 2).Value):
+                raise ValueError(f'[{header}] 引用的工作表缺少扫描编号，请核对报告。')
+            for row, values in enumerate(grid[1:], 5):
+                match = _PEAK_LINK.fullmatch(str(values[col-4] or ''))
+                if not match:
+                    if values[col-4] is not None and values[col-4] != '':
+                        raise ValueError(f'[{header}] 最高温列混有手工数值，无法确认附表归属。')
+                    continue
+                address = column_index_from_string(match[3])
+                expected = re.search(r'\d+', str(summary.Cells(row, 2).Value))
+                actual = re.search(r'\d+', str(detail.Cells(3, address).Value))
+                if not expected or not actual or expected[0] != actual[0]:
+                    raise ValueError(f'[{header}] 总表与附表的通道编号不一致，请核对报告。')
+        record['sheet'] = tabs[target].Name
+    _validate_condition_positions(state)
+
+
+def _rename_generated_conditions(book, prepared, state):
+    occupied = {s.Name.casefold() for s in book.Worksheets}
+    occupied.update(r['sheet'].casefold() for r in state['conditions'].values())
+    for cond in prepared:
+        record = state['conditions'][cond['id']]
+        old = record['sheet']
+        base = sanitize_sheet_title(cond['name'])
+        name = base
+        index = 1
+        while name.casefold() in occupied and name.casefold() != old.casefold():
+            suffix = f' ({index})'
+            name = base[:31-len(suffix)] + suffix
+            index += 1
+        if old == name:
+            continue
+        book.Worksheets.Item(old).Name = name
+        occupied.discard(old.casefold())
+        occupied.add(name.casefold())
+        record['sheet'] = name
+
+
 def _compact_condition_columns(summary, state):
     """Move only the condition cells, leaving specification columns and photos alone."""
     bottom = 28 if summary.Cells(28, 1).Value in ('功率阶段', '采集及功率阶段') else 27
@@ -583,8 +718,13 @@ def delete_condition_results(project_excel, conditions, project_config, config_p
             summary = _get_summary_sheet(book)
             state = _load_report_state(book)
             _validate_condition_positions(state)
+            _release_empty_condition_reservations(book, summary, state)
             targets = [_condition_result_to_delete(summary, state, condition, registry)
                        for condition in conditions]
+            for key, record in targets:
+                if record:
+                    state['conditions'][key] = record
+            _reconcile_detail_sheets(book, summary, state)
             columns = [int(record['column']) for _, record in targets if record is not None]
             if len(columns) != len(set(columns)):
                 raise ValueError('所选工况对应同一总表列，无法安全删除；原报告未修改')
@@ -594,10 +734,7 @@ def delete_condition_results(project_excel, conditions, project_config, config_p
                 sheet_name = record['sheet']
                 if sheet_name.casefold() in (*SUMMARY_NAMES, STATE_SHEET.casefold()):
                     raise ValueError('工况附表记录异常，不能删除总表；原报告未修改')
-                for sheet in book.Worksheets:
-                    if sheet.Name.casefold() == sheet_name.casefold():
-                        sheet.Delete()
-                        break
+                book.Worksheets.Item(sheet_name).Delete()
                 col = int(record['column'])
                 bottom = 28 if summary.Cells(28, 1).Value in ('功率阶段', '采集及功率阶段') else 27
                 summary.Range(summary.Cells(4, col), summary.Cells(bottom, col)).ClearContents()
@@ -606,6 +743,9 @@ def delete_condition_results(project_excel, conditions, project_config, config_p
             if changed:
                 _release_empty_condition_reservations(book, summary, state)
                 _compact_condition_columns(summary, state)
+                if summary.Name == '温升测试':
+                    from dev_report import format_temperature_cells
+                    format_temperature_cells(summary, project_config.get('channels', []))
                 excel.CutCopyMode = False
                 _order_condition_sheets(book, summary, state)
                 _save_report_state(book, state)
@@ -1035,6 +1175,7 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
         prepared.append(item)
         log_callback(f'[{item["name"]}] CSV 第 {item["header_row"] + 1} 行开始，'
                      f'{len(item["data"])} 行数据，{len(channels_config)} 个通道已匹配')
+    _log_shared_csvs(project_config.get('source_config_dir'), project_excel, condition_configs, log_callback)
 
     resource_dir = getattr(sys, '_MEIPASS', os.path.dirname(__file__))
     reference_path = os.path.join(resource_dir, 'assets', REFERENCE_NAME)
@@ -1045,6 +1186,7 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
     temp_fd, work_path = tempfile.mkstemp(prefix='~thermal_', suffix='.xlsx',
                                           dir=os.path.dirname(report_path))
     os.close(temp_fd)
+    photo_cache = None
     try:
         shutil.copy2(report_path, work_path)
         original_hash = _report_digest(work_path)
@@ -1073,10 +1215,17 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
             state = _load_report_state(output_book)
             _validate_condition_positions(state)
             _release_empty_condition_reservations(output_book, summary, state)
+            _reconcile_detail_sheets(output_book, summary, state)
             _compact_condition_columns(summary, state)
             excel.CutCopyMode = False
             _assign_conditions(output_book, summary, state, registry,
                                {item['id'] for item in prepared})
+            # Legacy workbooks may have summary columns but no hidden registry.
+            bound = {k: r for k, r in state['conditions'].items()
+                     if summary.Cells(4, int(r['column'])).Value}
+            _reconcile_detail_sheets(output_book, summary, {'conditions': bound})
+            _validate_condition_positions(state)
+            _rename_generated_conditions(output_book, prepared, state)
             _write_summary(summary, prepared, channels_config, state)
             simplified_report = project_config.get('simplified_report', project_config.get('development', False))
             if simplified_report:
@@ -1088,6 +1237,10 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
             _write_summary_images(summary, state, selected_images, image_registry,
                                   project_config.get('deleted_image_ids', []),
                                   legacy_hashes, log_callback, expected_hashes)
+            public_photos = []
+            if simplified_report:
+                photo_cache = tempfile.TemporaryDirectory(prefix='thermal_photos_')
+                public_photos = _public_photo_paths(work_path, state['images'], photo_cache.name)
             for index, cond in enumerate(prepared):
                 first_row = 5 if simplified_report else 4
                 last_row = _write_detail(excel, output_book, reference_sheet,
@@ -1096,7 +1249,7 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
                     column = state['conditions'][cond['id']]['column']
                     format_detail(output_book.Worksheets.Item(cond['sheet_name']), summary,
                                   column, cond, channels_config, positions,
-                                  phase_settings.get(cond['id'], {}), log_callback)
+                                  phase_settings.get(cond['id'], {}), log_callback, public_photos)
                 log_callback(f'[{cond["name"]}] Excel 原生折线图已插入，'
                              f'扫描时间 A{first_row}:A{last_row}，温度 C{first_row}:'
                              f'{get_column_letter(len(channels_config) + 2)}{last_row}')
@@ -1136,5 +1289,7 @@ def process_bulk_thermal_data(project_excel, condition_configs, fixed_images,
             ) from error
         log_callback('报告已由 Excel 原生图表流程生成完毕')
     finally:
+        if photo_cache is not None:
+            photo_cache.cleanup()
         if os.path.exists(work_path):
             os.remove(work_path)

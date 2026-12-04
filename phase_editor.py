@@ -87,6 +87,7 @@ class PhaseEditor(QDialog):
         self.events.setMaximumHeight(90)
         form.addRow('降档时间及说明', self.events)
         self.note = QPlainTextEdit(phase_text(self.settings.get('summary','')))
+        self.note.setPlaceholderText('每行一个阶段，例如 5.05V/2.88A 0h30min50s。已选曲线 DB 时，留空可自动生成。')
         self.note.setMaximumHeight(72)
         form.addRow('总表功率阶段', self.note)
         self.message = QLabel('以测点持续升温的起点对应图上开始带载时间。请核对候选点，再保存。')

@@ -118,6 +118,59 @@ def _events(rows, times, period, active):
     return first, sorted(events)
 
 
+def _measured_stages(rows, first, edges, period, active):
+    """Summarize sustained electrical plateaus, excluding idle time and gaps."""
+    stages = []
+    boundaries = {idx for idx, label in edges if '持续减流' in label}
+    start = first
+    taper = False
+
+    def finish(stop):
+        span = rows[start:stop]
+        if len(span) < 3:
+            return
+        duration = round(span[-1][0] - span[0][0] + period)
+        if duration < 30:
+            return
+        volts = median(r[1] for r in span)
+        amps = median(abs(r[2]) for r in span)
+        # A steadily drifting interval has no single representative setting.
+        quarter = max(1, len(span) // 4)
+        early, late = span[:quarter], span[-quarter:]
+        for col, tolerance in ((1, max(.3, abs(volts)*.06)), (2, max(.10, amps*.10))):
+            if abs(median(r[col] for r in early)-median(r[col] for r in late)) > tolerance:
+                return
+        stages.append({'volts': volts, 'amps': amps, 'seconds': duration, 'taper': taper})
+
+    i = first
+    previous = None
+    # Compare five-second median windows. Individual glitches do not turn a
+    # long plateau into a string of separate stages.
+    while i < len(rows):
+        j = i + 1
+        while (j < len(rows) and rows[j][0]-rows[i][0] < 5 and j not in boundaries
+               and rows[j][0]-rows[j-1][0] <= 3*period):
+            j += 1
+        block = rows[i:j]
+        v, a, p = (median(r[k] for r in block) for k in (1, 2, 3))
+        loaded = p >= active
+        gap = i > first and rows[i][0]-rows[i-1][0] > 3*period
+        stepped = previous is not None and (
+            abs(previous[0]-v) > max(.35, abs(v)*.06)
+            or abs(previous[1]-a) > max(.10, abs(a)*.08))
+        if gap or stepped or i in boundaries or loaded != (previous is not None):
+            if previous is not None:
+                finish(i)
+            start = i
+            resumed = stepped and previous is not None and p > abs(previous[0]*previous[1])*1.08
+            taper = i in boundaries or (taper and loaded and not gap and not resumed)
+        previous = (v, a) if loaded else None
+        i = j
+    if previous is not None:
+        finish(i)
+    return stages
+
+
 def analyze_meter(path):
     rows=read_trace(path)
     times=[r[0] for r in rows]
@@ -133,7 +186,8 @@ def analyze_meter(path):
         events.append({'seconds':t,'label':label})
         table.append([clock_text(t),label,round(v,4),round(a,4),round(p,4)])
     return {'events':events,'load_start':times[first],'event_table':table,
-            'period':period,'samples':len(rows)}
+            'period':period,'samples':len(rows),
+            'stages':_measured_stages(rows, first, edges, period, active)}
 
 
 def bind_meter(path, settings):

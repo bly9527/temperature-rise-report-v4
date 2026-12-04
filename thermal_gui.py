@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 import os
+import argparse
 import sys
 import json
+import math
 import subprocess
 import shutil
 import tempfile
@@ -16,13 +18,13 @@ from PyQt5.QtWidgets import (
     QProgressBar, QTextEdit, QGroupBox, QMessageBox, QSplitter,
     QInputDialog, QListWidget, QListWidgetItem, QDialog
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QLibraryInfo, QTimer
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QLibraryInfo, QTimer, QLockFile
 from PyQt5.QtGui import QFont
 
 from thermal_processor import process_bulk_thermal_data, delete_condition_results
 from thermal_license import Activation
 
-APP_VERSION = '4.1.0'
+APP_VERSION = '4.1.1'
 
 def configure_qt_plugins():
     # Some Qt5 Windows wheels lose non-ASCII characters in their built-in path.
@@ -165,7 +167,7 @@ class ImportPowerZThread(QThread):
 
 
 class ThermalApp(QMainWindow):
-    def __init__(self, development=False):
+    def __init__(self, development=False, data_dir=None):
         super().__init__()
         self.setWindowTitle(f"温升报告自动生成系统 v{APP_VERSION} - Excel原生折线图")
         self.resize(1300, 900)
@@ -174,6 +176,8 @@ class ThermalApp(QMainWindow):
         self.development = development
         self.base_dir = get_base_dir()
         resource_dir = getattr(sys, '_MEIPASS', self.base_dir)
+        if data_dir:
+            self.base_dir = os.path.abspath(data_dir)
         if development:
             self.setWindowTitle('【开发版】' + self.windowTitle())
             self.base_dir = os.path.join(self.base_dir, 'dev_data')
@@ -186,6 +190,12 @@ class ThermalApp(QMainWindow):
         self.current_project_excel = ""
         self.pending_image_deletions = []
         self.deleted_image_records = []
+        self.type_library_path = os.path.join(self.base_dir, 'component_limits.json')
+        self.component_limits = {}
+        try:
+            self.component_limits = self.read_component_limits()
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, '元器件类型库读取失败', str(error))
         self.init_ui()
         self.load_project_list()
 
@@ -247,15 +257,21 @@ class ThermalApp(QMainWindow):
         lyt_ch_tools.addStretch()
         lyt_ch.addLayout(lyt_ch_tools)
 
-        self.table_channels = QTableWidget(60, 3)
+        btn_types = QPushButton("管理元器件类型")
+        btn_types.clicked.connect(self.manage_component_types)
+        lyt_ch_tools.insertWidget(0, btn_types)
+        self.table_channels = QTableWidget(60, 4)
         # Qt 5 on Windows can recurse in IME handling when typing directly
         # into a selected cell in a table containing setCellWidget widgets.
         # Create the real editor on selection, before the first IME keystroke.
         self.table_channels.setEditTriggers(QTableWidget.AllEditTriggers)
-        self.table_channels.setHorizontalHeaderLabels(["启用/硬件名", "自定义命名(输出用)", "报警限值(℃)"])
+        self.table_channels.setHorizontalHeaderLabels(["启用/硬件名", "测点名称", "上限 (℃)", "元器件类型"])
         self.table_channels.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.table_channels.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table_channels.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.table_channels.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
+        self.table_channels.horizontalHeader().moveSection(3, 2)
+        self.table_channels.setColumnWidth(3, 145)
         lyt_ch.addWidget(self.table_channels)
 
         # 初始化固定的 60 个通道
@@ -273,6 +289,10 @@ class ThermalApp(QMainWindow):
             self.table_channels.setCellWidget(idx, 0, w_chk)
             self.table_channels.setItem(idx, 1, QTableWidgetItem(""))
             self.table_channels.setItem(idx, 2, QTableWidgetItem(""))
+            combo = QComboBox()
+            self.table_channels.setCellWidget(idx, 3, combo)
+            self.populate_type_choices(idx, '')
+            combo.activated[int].connect(lambda _, row=idx: self.select_component_type(row))
 
         lyt_left.addWidget(group_channels)
         splitter.addWidget(left_widget)
@@ -367,7 +387,7 @@ class ThermalApp(QMainWindow):
         lyt_run.addLayout(lyt_run_tools)
 
         main_layout.addWidget(group_run)
-        splitter.setSizes([450, 800])
+        splitter.setSizes([545, 705])
 
     def log(self, msg):
         self.txt_log.append(msg)
@@ -437,11 +457,8 @@ class ThermalApp(QMainWindow):
                     if self.cbo_projects.count() == 0:
                         self.current_project_excel = ""
                         self.table_conds.setRowCount(0)
-                        self.list_fixed_imgs.clear()
-                        for r in range(self.table_channels.rowCount()):
-                            self.table_channels.cellWidget(r, 0).findChild(QCheckBox).setChecked(False)
-                            self.table_channels.setItem(r, 1, QTableWidgetItem(""))
-                            self.table_channels.setItem(r, 2, QTableWidgetItem(""))
+                        self.table_fixed_imgs.setRowCount(0)
+                        self.apply_channel_config([])
                 except Exception as e:
                     QMessageBox.critical(self, "错误", f"删除失败：{str(e)}")
 
@@ -494,6 +511,126 @@ class ThermalApp(QMainWindow):
                 c.get('id'), c.get('phases')
             )
 
+    def read_component_limits(self):
+        try:
+            with open(self.type_library_path, encoding='utf-8') as stream:
+                limits = json.load(stream)
+        except FileNotFoundError:
+            return {}
+        if not isinstance(limits, dict):
+            raise ValueError('元器件类型库格式错误。')
+        for name, limit in limits.items():
+            self.validate_component_limit(name, limit)
+        return limits
+
+    @staticmethod
+    def validate_component_limit(name, limit):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('请填写元器件类型名称。')
+        try:
+            valid = isinstance(limit, str) and math.isfinite(float(limit))
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError(f'请为“{name}”填写有效的温度上限。')
+
+    def manage_component_types(self):
+        try:
+            original = self.read_component_limits()
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, '元器件类型库读取失败', str(error))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle('管理元器件类型')
+        dialog.resize(430, 340)
+        layout = QVBoxLayout(dialog)
+        table = QTableWidget(0, 2)
+        table.setHorizontalHeaderLabels(['元器件类型', '温度上限 (℃)'])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        layout.addWidget(table)
+
+        def add_row(name='', limit=''):
+            row = table.rowCount()
+            table.insertRow(row)
+            table.setItem(row, 0, QTableWidgetItem(name))
+            table.setItem(row, 1, QTableWidgetItem(limit))
+            table.setCurrentCell(row, 0)
+
+        for name, limit in original.items():
+            add_row(name, limit)
+        if not original:
+            add_row()
+
+        def save():
+            limits = {}
+            try:
+                for row in range(table.rowCount()):
+                    name = table.item(row, 0).text().strip()
+                    limit = table.item(row, 1).text().strip()
+                    self.validate_component_limit(name, limit)
+                    if name in limits:
+                        raise ValueError(f'元器件类型“{name}”重复。')
+                    limits[name] = limit
+                lock = QLockFile(self.type_library_path + '.lock')
+                if not lock.tryLock(0):
+                    raise ValueError('类型库正在保存，请稍后重试。')
+                try:
+                    if self.read_component_limits() != original:
+                        raise ValueError('类型库已被其他窗口更新，请重新打开后编辑。')
+                    write_json_atomic(self.type_library_path, limits)
+                finally:
+                    lock.unlock()
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(dialog, '类型库保存失败', str(error))
+                return
+            self.component_limits = limits
+            for row in range(self.table_channels.rowCount()):
+                selected = self.table_channels.cellWidget(row, 3).currentData()
+                self.populate_type_choices(row, selected)
+            dialog.accept()
+
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        add = QPushButton('新增类型')
+        add.clicked.connect(lambda: add_row())
+        remove = QPushButton('删除选中行')
+        remove.clicked.connect(lambda: table.removeRow(table.currentRow()))
+        actions.addWidget(add)
+        actions.addWidget(remove)
+        actions.addStretch()
+        cancel = QPushButton('取消')
+        cancel.clicked.connect(dialog.reject)
+        actions.addWidget(cancel)
+        confirm = QPushButton('保存')
+        confirm.setStyleSheet('background-color: #0057d2; border-radius: 8px;')
+        confirm.clicked.connect(save)
+        actions.addWidget(confirm)
+        dialog.exec_()
+
+    def populate_type_choices(self, row, selected):
+        combo = self.table_channels.cellWidget(row, 3)
+        combo.clear()
+        combo.addItem('手动 / 无上限', '')
+        for name, limit in self.component_limits.items():
+            combo.addItem(name, name)
+            combo.setItemData(combo.count() - 1, f'类型库上限 {limit} ℃', Qt.ToolTipRole)
+        if selected and selected not in self.component_limits:
+            combo.addItem(f'{selected}（已存）', selected)
+        combo.setCurrentIndex(combo.findData(selected))
+        item = self.table_channels.item(row, 2)
+        flags = item.flags()
+        item.setFlags(flags & ~Qt.ItemIsEditable if selected else flags | Qt.ItemIsEditable)
+
+    def select_component_type(self, row):
+        combo = self.table_channels.cellWidget(row, 3)
+        name = combo.currentData()
+        item = self.table_channels.item(row, 2)
+        if name in self.component_limits:
+            item.setText(self.component_limits[name])
+        elif not name:
+            item.setText('')
+        self.populate_type_choices(row, name)
+
     def apply_channel_config(self, channels):
         for r in range(self.table_channels.rowCount()):
             w = self.table_channels.cellWidget(r, 0)
@@ -501,14 +638,11 @@ class ThermalApp(QMainWindow):
             h_name = chk.text()
 
             matched = next((c for c in channels if c.get("hardware_name") == h_name), None)
-            if matched:
-                chk.setChecked(matched.get("enabled", False))
-                self.table_channels.setItem(r, 1, QTableWidgetItem(matched.get("custom_name", "")))
-                self.table_channels.setItem(r, 2, QTableWidgetItem(matched.get("limit", "")))
-            else:
-                chk.setChecked(False)
-                self.table_channels.setItem(r, 1, QTableWidgetItem(""))
-                self.table_channels.setItem(r, 2, QTableWidgetItem(""))
+            channel = matched or {}
+            chk.setChecked(channel.get('enabled', False))
+            self.table_channels.item(r, 1).setText(channel.get('custom_name', ''))
+            self.table_channels.item(r, 2).setText(str(channel.get('limit', '')))
+            self.populate_type_choices(r, channel.get('component_type', ''))
 
     def read_channel_presets(self):
         directory = os.path.join(self.base_dir, 'channel_presets')
@@ -538,6 +672,7 @@ class ThermalApp(QMainWindow):
                         or channel['hardware_name'] in used
                         or not isinstance(channel.get('enabled'), bool)
                         or not isinstance(channel.get('custom_name'), str)
+                        or not isinstance(channel.get('component_type', ''), str)
                         or not isinstance(channel.get('limit'), str)):
                     raise ValueError(f'通道存档 {filename} 的通道内容无效。')
                 used.add(channel['hardware_name'])
@@ -604,13 +739,7 @@ class ThermalApp(QMainWindow):
             QMessageBox.No
         )
         if reply == QMessageBox.Yes:
-            for r in range(self.table_channels.rowCount()):
-                w = self.table_channels.cellWidget(r, 0)
-                if w:
-                    chk = w.findChild(QCheckBox)
-                    if chk: chk.setChecked(False)
-                self.table_channels.setItem(r, 1, QTableWidgetItem(""))
-                self.table_channels.setItem(r, 2, QTableWidgetItem(""))
+            self.apply_channel_config([])
             self.log("已清空所有硬件通道配置。")
 
     def clear_fixed_images(self):
@@ -915,9 +1044,13 @@ class ThermalApp(QMainWindow):
             checkbox = self.table_channels.cellWidget(row, 0).findChild(QCheckBox)
             name = self.table_channels.item(row, 1).text()
             limit = self.table_channels.item(row, 2).text()
-            if checkbox.isChecked() or name or limit:
-                channels.append({'hardware_name': checkbox.text(), 'enabled': checkbox.isChecked(),
-                                 'custom_name': name, 'limit': limit})
+            component = self.table_channels.cellWidget(row, 3).currentData()
+            if checkbox.isChecked() or name or limit or component:
+                channel = {'hardware_name': checkbox.text(), 'enabled': checkbox.isChecked(),
+                           'custom_name': name, 'limit': limit}
+                if component:
+                    channel['component_type'] = component
+                channels.append(channel)
         return channels
 
     def collect_project_config(self):
@@ -1022,17 +1155,13 @@ class ThermalApp(QMainWindow):
 
         # 2. 收集通道配置
         channels_config = []
-        for r in range(self.table_channels.rowCount()):
-            w = self.table_channels.cellWidget(r, 0)
-            chk = w.findChild(QCheckBox)
-            if chk and chk.isChecked():
-                h_name = chk.text()
-                c_name = self.table_channels.item(r, 1).text() if self.table_channels.item(r, 1) else ""
-                limit = self.table_channels.item(r, 2).text() if self.table_channels.item(r, 2) else ""
-                if not c_name.strip():
-                    QMessageBox.warning(self, "警告", f"勾选的通道 '{h_name}' 没有填写自定义命名！")
+        for channel in project_config['channels']:
+            if channel['enabled']:
+                name = channel['custom_name'].strip()
+                if not name:
+                    QMessageBox.warning(self, "警告", f"勾选的通道 '{channel['hardware_name']}' 没有填写自定义命名！")
                     return
-                channels_config.append({"hardware_name": h_name, "custom_name": c_name.strip(), "limit": limit})
+                channels_config.append(dict(channel, custom_name=name))
 
         if not channels_config:
             QMessageBox.warning(self, "错误", "至少需要勾选并配置一个硬件通道！")
@@ -1078,7 +1207,8 @@ class ThermalApp(QMainWindow):
         self.progress_bar.setValue(0)
 
         self.worker = WorkerThread(self.current_project_excel, cond_configs, fixed_images,
-                                   channels_config, dict(project_config, simplified_report=True))
+                                   channels_config, dict(project_config, simplified_report=True,
+                                                         source_config_dir=self.cfg_dir))
         self.worker.progress_updated.connect(self.progress_bar.setValue)
         self.worker.log_updated.connect(self.log)
         self.worker.finished_signal.connect(self.on_process_finished)
@@ -1204,7 +1334,11 @@ def main():
     expiry = authorize(activation)
     if expiry is None:
         return 0
-    window = ThermalApp(development='--dev' in sys.argv[1:])
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--dev', action='store_true')
+    parser.add_argument('--data-dir')
+    options, _ = parser.parse_known_args()
+    window = ThermalApp(development=options.dev, data_dir=options.data_dir)
     title = window.windowTitle()
 
     def show_expiry(end):

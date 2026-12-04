@@ -70,6 +70,44 @@ class ChannelEditingTests(unittest.TestCase):
         self.assertEqual(saved['conditions'][0]['name'], '无线充电')
         self.assertEqual(saved['conditions'][0]['id'], 'existing')
 
+    def test_component_type_library_keeps_project_and_preset_limit_snapshots(self):
+        def edit_library(limit):
+            def fill_dialog():
+                dialog = self.app.activeModalWidget()
+                table = dialog.findChild(gui.QTableWidget)
+                table.item(0, 0).setText('外壳')
+                table.item(0, 1).setText(limit)
+                next(b for b in dialog.findChildren(QPushButton) if b.text() == '保存').click()
+            gui.QTimer.singleShot(0, fill_dialog)
+            self.window.manage_component_types()
+
+        def choose(row, name):
+            combo = self.window.table_channels.cellWidget(row, 3)
+            combo.setCurrentIndex(combo.findData(name))
+            combo.activated[int].emit(combo.currentIndex())
+
+        edit_library('48')
+        for row, name in enumerate(('背壳右边', '背壳中间')):
+            self.window.table_channels.item(row, 1).setText(name)
+            choose(row, '外壳')
+        saved = self.window.save_project_config()['channels']
+        self.save_preset()
+        self.assertEqual([(ch['component_type'], ch['limit']) for ch in saved], [('外壳', '48')]*2)
+        edit_library('52')
+        self.window.on_project_changed()
+        self.assertEqual(self.window.collect_channel_config(), saved)
+        self.assertEqual(self.window.read_channel_presets()[0][1]['channels'], saved)
+        choose(0, '外壳')
+        self.assertEqual(self.window.table_channels.item(0, 2).text(), '52')
+        self.assertEqual(self.window.table_channels.item(1, 2).text(), '48')
+        choose(0, '')
+        self.assertEqual(self.window.table_channels.item(0, 2).text(), '')
+        with patch.object(gui, 'get_base_dir', return_value=self.directory.name):
+            reopened = gui.ThermalApp()
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.component_limits, {'外壳': '52'})
+        self.assertEqual(reopened.collect_channel_config(), saved)
+
     def test_development_db_picker_saves_binding_and_keeps_it_after_bad_input(self):
         root = Path(self.directory.name)
         project = root / 'dev_data' / 'configs' / 'test.json'

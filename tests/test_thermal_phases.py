@@ -6,17 +6,35 @@ from pathlib import Path
 from PyQt5.QtGui import QImage, QColor
 from phase_editor import curve_steps
 from thermal_phases import clock_text, locate_events, meter_steps, parse_elapsed, phase_text
-from powerz_db import analyze_meter
-from dev_report import report_stage_text
+from powerz_db import analyze_meter, _measured_stages
+from dev_report import measured_stage_text, report_stage_text
 
 
 class PhaseTests(unittest.TestCase):
     channels = [{'custom_name': '面壳'}, {'custom_name': '环温'}]
 
+    def test_db_plateaus_exclude_gaps_idle_and_charging_taper(self):
+        times = list(range(100)) + list(range(500,540))
+        rows = [(t,9,2 if t<40 else (0 if t<50 else 1),0) for t in times]
+        rows = [(t,v,a,v*a) for t,v,a,_ in rows]
+        stages = _measured_stages(rows,0,[(50,'持续减流起点')],1,.2)
+        self.assertEqual([s['seconds'] for s in stages], [40,50,40])
+        self.assertEqual([s['taper'] for s in stages], [False,True,False])
+        self.assertNotIn('0:00:50', measured_stage_text(stages, True))
+        self.assertIn('0:00:50', measured_stage_text(stages, False))
+
+    def test_recurring_stages_report_measured_total(self):
+        item = {'volts':9., 'amps':1.5,'seconds':30,'taper':False}
+        self.assertEqual(measured_stage_text([item]*20, True),'9V/1.5A 20段合计 0:10:00')
+
     def test_report_power_stage_format_omits_charging_taper(self):
         source = '约9V / 1.55A 0:47:10\n约9V / 尾段渐降 0:52:50\n约5V / 1.5A 1:00:02'
         self.assertEqual(report_stage_text(source, True), '9V/1.55A 0h47min10s\n5V/1.5A 1h0min2s')
         self.assertIn('尾段渐降', report_stage_text(source, False))
+
+    def test_fractional_stage_duration_keeps_precision_in_report(self):
+        self.assertEqual(report_stage_text('约5 v / 2.4 a持续 0:00:02.05', False),
+                         '5V/2.4A持续 0h0min2.05s')
 
     def data(self):
         return [(46000 + i*5/86400, i, 25+max(0,min(i-12,12))*.3, 25+i*.5)

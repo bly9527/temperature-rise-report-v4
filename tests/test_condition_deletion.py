@@ -9,6 +9,7 @@ from unittest.mock import patch
 from thermal_processor import (
     _condition_result_to_delete, _compact_condition_columns,
     _commit_condition_deletion, _load_report_state, _validate_condition_positions,
+    _reconcile_detail_sheets, _log_shared_csvs,
 )
 
 
@@ -49,6 +50,46 @@ class Summary:
 
 
 class DeletionTests(unittest.TestCase):
+    def test_shared_measurements_detect_copies_but_not_same_size_different_csv(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for name, content in [('current', b'123'), ('copy', b'123'), ('other', b'321')]:
+                path = folder / (name + '.csv')
+                path.write_bytes(content)
+                config = {'project_excel': str(folder / (name+'.xlsx')), 'conditions': [{'csv':str(path)}]}
+                (folder/(name+'.json')).write_text(json.dumps(config), encoding='utf8')
+            messages = []
+            _log_shared_csvs(folder, folder/'current.xlsx',
+                             [{'csv':str(folder/'current.csv'), 'name':'充电'}], messages.append)
+            self.assertEqual(len(messages), 1)
+            self.assertIn('【copy】', messages[0])
+
+    def reconcile(self, formulas, titles=("C口'放电",), actual='102 (℃)'):
+        grid = [['工况 A'] + [None]*11] + [[None]*12 for _ in range(23)]
+        for row, col, formula in formulas:
+            grid[row-4][col-4] = formula
+        summary = SimpleNamespace(Range=lambda _: SimpleNamespace(Formula=grid),
+                                  Cells=lambda *_: SimpleNamespace(Value='102 (℃)'))
+        tabs = [SimpleNamespace(Name=name, Cells=lambda r,c: SimpleNamespace(
+            Value='扫描编号' if c==2 else actual)) for name in titles]
+        record = {'column': 4, 'name':'工况 A', 'sheet':'旧附表'}
+        _reconcile_detail_sheets(SimpleNamespace(Worksheets=tabs), summary, {'conditions':{'id':record}})
+        return record['sheet']
+
+    def test_reconcile_renamed_tab_from_escaped_peak_formula(self):
+        self.assertEqual(self.reconcile([(5,4,"='C口''放电'!$C$2")]), "C口'放电")
+
+    def test_reconcile_rejects_shared_mixed_missing_or_invalid_references(self):
+        formula = "='C口''放电'!$C$2"
+        for links in ([(5,4,formula),(5,5,formula)], [(5,4,formula),(6,4,'=其他!D2')],
+                      [(5,4,'=#REF!')], [(5,4,25)], [(5,4,'=其他!D2')]):
+            with self.subTest(links=links), self.assertRaises(ValueError):
+                self.reconcile(links)
+        with self.assertRaisesRegex(ValueError,'通道编号'):
+            self.reconcile([(5,4,formula)],actual='114 (℃)')
+        with self.assertRaisesRegex(ValueError,'冲突'):
+            self.reconcile([(5,4,formula)],titles=("C口'放电",'旧附表'))
+
     def test_legacy_excel_numeric_state_keys_are_loaded_as_text(self):
         values = {(1, 1): 'thermal-state-v1'}
         for row, key in enumerate((0.0, 18.0, '00042'), 2):
